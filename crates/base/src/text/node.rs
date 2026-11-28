@@ -2150,6 +2150,9 @@ struct TableColumnWidths {
     inline_code: HighlightStyle,
     /// Maxima from ordinary text only. Custom cells may shrink after an update.
     widths: Vec<f32>,
+    /// The widest unbroken word of each column's ordinary text, with the
+    /// cell's padding and border: the width below which a word has to break.
+    words: Vec<f32>,
     custom_cells: Vec<(usize, usize)>,
 }
 
@@ -3531,6 +3534,10 @@ struct TableColumn {
     max: f32,
     /// The width below which the column stops shrinking.
     min: f32,
+    /// The width the column starts from before the spare width is shared:
+    /// its widest unbroken word, so a word is split only when the table
+    /// cannot give every column that much. Zero when the table scrolls.
+    basis: f32,
     divider: f32,
 }
 
@@ -3560,6 +3567,18 @@ fn measure_table_columns(
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<f32> {
+    measure_table_columns_and_words(table, col_count, node_cx, window, cx).0
+}
+
+/// [`measure_table_columns`] with the width of each column's widest unbroken
+/// word, which the column keeps while it wraps.
+fn measure_table_columns_and_words(
+    table: &Table,
+    col_count: usize,
+    node_cx: &NodeContext,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Vec<f32>, Vec<f32>) {
     let text_styles = TableTextStyles::new(&node_cx.style, window);
     let rem_size = window.rem_size();
     let mono_family = cx.theme().tokens.typography.mono;
@@ -3578,7 +3597,7 @@ fn measure_table_columns(
             .cloned()
     });
     let measured = cached.unwrap_or_else(|| {
-        let (widths, custom_cells) =
+        let (widths, words, custom_cells) =
             measure_table_text_columns(table, col_count, &text_styles, node_cx, window, cx);
         let measured = Arc::new(TableColumnWidths {
             text_system: text_system_id(window),
@@ -3587,6 +3606,7 @@ fn measure_table_columns(
             mono_family,
             inline_code,
             widths,
+            words,
             custom_cells,
         });
         if let Ok(mut cache) = table.column_widths_cache.0.lock() {
@@ -3613,7 +3633,7 @@ fn measure_table_columns(
         };
         col_w[ix] = col_w[ix].max(f32::from(width) + CELL_PAD_PX + border);
     }
-    col_w
+    (col_w, measured.words.clone())
 }
 
 // The first measurement still visits all ordinary cells. This cache avoids
@@ -3625,8 +3645,9 @@ fn measure_table_text_columns(
     node_cx: &NodeContext,
     window: &mut Window,
     cx: &mut App,
-) -> (Vec<f32>, Vec<(usize, usize)>) {
+) -> (Vec<f32>, Vec<f32>, Vec<(usize, usize)>) {
     let mut col_w = vec![CELL_MIN_PX; col_count];
+    let mut word_w = vec![0.0_f32; col_count];
     let mut custom_cells = Vec::new();
     for (row_ix, row) in table.children.iter().enumerate() {
         let text_style = text_styles.row(row_ix);
@@ -3647,6 +3668,7 @@ fn measure_table_text_columns(
             let text = cell.children.text();
             let highlights = cell.children.inline_highlights(node_cx, cx);
             let mut w = 0.0_f32;
+            let mut longest_word = 0.0_f32;
             let mut line_start = 0;
             for line in text.split('\n') {
                 let start = line_start + (line.len() - line.trim_start().len());
@@ -3688,6 +3710,16 @@ fn measure_table_text_columns(
                         .width;
                 }
                 w = w.max(f32::from(line_w));
+                for word in line.split_whitespace() {
+                    let runs = text_runs(word.len(), text_style, &[]);
+                    let word_px = f32::from(
+                        window
+                            .text_system()
+                            .layout_line(word, font_size, &runs, None)
+                            .width,
+                    );
+                    longest_word = longest_word.max(word_px);
+                }
             }
             // Border-box widths, so the padding and border the cell draws
             // must leave the measured text its full width.
@@ -3697,9 +3729,10 @@ fn measure_table_text_columns(
                 0.
             };
             *slot = slot.max(w + CELL_PAD_PX + border);
+            word_w[ix] = word_w[ix].max(longest_word + CELL_PAD_PX + border);
         }
     }
-    (col_w, custom_cells)
+    (col_w, word_w, custom_cells)
 }
 
 impl Paragraph {
@@ -4216,7 +4249,8 @@ impl BlockNode {
             .map(|row| row.children.len())
             .max()
             .unwrap_or(0);
-        let col_w = measure_table_columns(table, col_count, node_cx, window, cx);
+        let (col_w, word_w) =
+            measure_table_columns_and_words(table, col_count, node_cx, window, cx);
         let scroll = matches!(style.table().overflow.x, Some(Overflow::Scroll));
         let nowrap = style.table_cell().text.white_space == Some(WhiteSpace::Nowrap);
         let rem_size = window.rem_size();
@@ -4232,6 +4266,7 @@ impl BlockNode {
             .iter()
             .enumerate()
             .map(|(ix, &w)| {
+                let word = word_w.get(ix).copied().unwrap_or(0.) + padding_delta;
                 let w = w + padding_delta;
                 let floor = if scroll && nowrap {
                     w
@@ -4248,9 +4283,15 @@ impl BlockNode {
                     0.
                 };
                 let max = device_ceil(w - divider);
+                let min = device_ceil(floor - divider).min(max);
                 TableColumn {
-                    min: device_ceil(floor - divider).min(max),
+                    min,
                     max,
+                    basis: if scroll {
+                        0.
+                    } else {
+                        device_ceil(word - divider).clamp(min, max)
+                    },
                     divider,
                 }
             })
@@ -4431,7 +4472,7 @@ impl BlockNode {
                 cells.push(
                     TableCellElement(
                         div()
-                            .flex_basis(px(0.))
+                            .flex_basis(px(column.basis))
                             .flex_grow(CELL_GROW)
                             .min_w(px(column.min))
                             .max_w(px(column.max))
