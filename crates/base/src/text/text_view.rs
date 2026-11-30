@@ -3952,6 +3952,55 @@ mod tests {
         }
     }
 
+    /// A table that does not scroll shows every column, however many there are.
+    #[test]
+    fn table_that_wraps_keeps_every_column_inside_it() {
+        use crate::text::inline::test_fonts::WideMonoTextSystem;
+        use gpui::TestApp;
+        use std::sync::Arc;
+
+        const CELL_BACKGROUND: u32 = 0x11aa77;
+        const WIDTH: f32 = 640.;
+
+        struct TableRoot(Entity<TextViewState>);
+
+        impl Render for TableRoot {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let cell = StyleRefinement::default().bg(gpui::rgb(CELL_BACKGROUND));
+                div().w(px(WIDTH)).child(
+                    TextView::new(&self.0).style(TextViewStyle::default().with_table_cell(cell)),
+                )
+            }
+        }
+
+        for columns in [8, 10, 12, 16] {
+            let row = |text: &str| format!("|{}\n", format!(" {text} |").repeat(columns));
+            let source = row("Heading") + &row("---") + &row("some longer words in here");
+            let mut app = TestApp::with_text_system(Arc::new(WideMonoTextSystem));
+            app.update(crate::init);
+            let mut window = app
+                .open_window(|_, cx| TableRoot(cx.new(|cx| TextViewState::markdown(&source, cx))));
+            window.draw();
+            app.run_until_parked();
+            window.draw();
+            window.update(|_, window, _| {
+                let background: gpui::Background = gpui::rgb(CELL_BACKGROUND).into();
+                let right = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.background == background)
+                    .map(|quad| quad.bounds.right())
+                    .max()
+                    .unwrap();
+                let edge = gpui::ScaledPixels::from(WIDTH * window.scale_factor());
+                assert!(
+                    right <= edge,
+                    "{columns} columns: {right:?} is past {edge:?}"
+                );
+            });
+        }
+    }
+
     /// A table wider than its frame shrinks its widest column. A narrower
     /// column keeps its content width rather than shrinking by the same
     /// ratio and wrapping the end of its text onto a line of its own, in the

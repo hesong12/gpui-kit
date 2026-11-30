@@ -4307,7 +4307,6 @@ impl BlockNode {
         let scroll = matches!(style.table().overflow.x, Some(Overflow::Scroll));
         let nowrap = style.table_cell().text.white_space == Some(WhiteSpace::Nowrap);
         let rem_size = window.rem_size();
-        let wrap_min_px = f32::from(rems(4.).to_pixels(rem_size));
         // Widths were measured with the default cell padding.
         let padding_delta = table_cell_padding_x(style, rem_size) - CELL_PAD_PX;
         // Lengths are rounded to device pixels for layout. Round the content
@@ -4328,7 +4327,9 @@ impl BlockNode {
                         .clamp(CELL_WRAP_MIN_PX, CELL_WRAP_MAX_PX)
                         .min(w)
                 } else {
-                    w.min(wrap_min_px)
+                    // A table that does not scroll has nowhere to put the
+                    // columns that would not fit, so none keeps a floor.
+                    0.
                 };
                 let divider = if ix + 1 < col_count {
                     CELL_BORDER_PX
